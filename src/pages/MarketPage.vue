@@ -557,7 +557,10 @@
         <div v-if="qrCodeDialog.data.message" class="q-my-lg">
           <strong><span v-text="qrCodeDialog.data.message"></span> </strong>
         </div>
-        <a v-else :href="'lightning:' + qrCodeDialog.data?.payment_request">
+        <a
+          v-else
+          :href="qrCodeDialog.data.payment_request ? 'lightning:' + qrCodeDialog.data.payment_request : undefined"
+        >
           <div v-if="qrCodeDialog.data.payment_request" :ratio="1">
             <vue-qrcode
               :value="qrCodeDialog.data.payment_request"
@@ -1144,6 +1147,15 @@ export default defineComponent({
       try {
         console.log(`Trying to connect to relay ${relayData.relayUrl}`);
         relayData.relay = NostrTools.relayInit(relayData.relayUrl);
+        const relay = relayData.relay;
+        relayData.challenge = null;
+        relayData.authAttempt = null;
+        relay.on("auth", (challenge) => {
+          if (relayData.relay !== relay || typeof challenge !== "string" ||
+              !challenge || challenge.length > 1024) return;
+          relayData.challenge = challenge;
+          this._subscribeOrderReplies(relayData);
+        });
         relayData.relay.on("connect", () => {
           relayData.connected = true;
           relayData.error = null;
@@ -1160,6 +1172,46 @@ export default defineComponent({
         relayData.connected = false;
         relayData.error = `${error}`;
         console.warn(`Failed to connect to ${relayData.relayUrl}`);
+      }
+    },
+
+    async _subscribeOrderReplies(data) {
+      // Only authenticate for a merchant the buyer is checking out with.
+      const merchant = this.activeOrderMerchant;
+      const { relay, challenge } = data;
+      const buyer = this.account?.pubkey;
+      if (!challenge || !buyer || !this.account.privkey || !merchant ||
+          !this._findRelaysForMerchant(merchant).includes(data.relayUrl)) return;
+      const attempt = JSON.stringify([buyer, challenge]);
+      if (data.authAttempt === attempt) return;
+      data.authAttempt = attempt;
+      try {
+        await NostrTools.nip42.authenticate({
+          relay,
+          challenge,
+          sign: (event) => NostrTools.finishEvent(event, this.account.privkey),
+        });
+        if (data.relay !== relay || data.challenge !== challenge ||
+            this.account?.pubkey !== buyer) return;
+        // A relay may have closed the original DM filter before AUTH.
+        // Include recent replies even if a newer catalog event advanced the cursor.
+        data.replySub?.unsub();
+        data.replySub = relay.sub([{
+          kinds: [4],
+          "#p": [buyer],
+          since: Math.floor(Date.now() / 1000) - 300,
+          limit: 100,
+        }]);
+        data.replySub.on("event", (event) => {
+          if (data.relay === relay && this.account?.pubkey === buyer) {
+            this._processEvents([event], data);
+          }
+        });
+      } catch {
+        if (data.relay === relay && data.authAttempt === attempt) {
+          data.authAttempt = null;
+          console.warn("Order reply authentication failed", data.relayUrl);
+        }
       }
     },
 
@@ -1241,9 +1293,8 @@ export default defineComponent({
       try {
         const relayKey = await this._toRelayKey(relayUrl);
         const relayData = this.relaysData[relayKey];
-        if (relayData?.connected) {
-          await relayData.relay.publish(event);
-        }
+        if (!relayData?.connected) return false;
+        await relayData.relay.publish(event);
         return true;
       } catch (error) {
         console.warn(error);
@@ -1382,7 +1433,7 @@ export default defineComponent({
         e.content
       );
 
-      this._persistDMEvent(e, peerPubkey);
+      if (!this._persistDMEvent(e, peerPubkey)) return;
       if (isJson(e.content)) {
         await this._handleStructuredDm(e, peerPubkey);
       }
@@ -1870,6 +1921,17 @@ export default defineComponent({
         .map((t) => t[1]);
 
       const merchantRelays = this._findRelaysForMerchant(merchantPubkey[0]);
+      this.qrCodeDialog = {
+        data: {
+          payment_request: null,
+          message: null,
+        },
+        dismissMsg: null,
+        show: true,
+      };
+      for (const data of Object.values(this.relaysData)) {
+        if (data.connected) this._subscribeOrderReplies(data);
+      }
       const relayCount = await this._publishEventToRelays(
         event,
         merchantRelays
@@ -1880,14 +1942,7 @@ export default defineComponent({
           ? `The order has been placed (${relayCount} relays)!`
           : "Order could not be placed",
       });
-      this.qrCodeDialog = {
-        data: {
-          payment_request: null,
-          message: null,
-        },
-        dismissMsg: null,
-        show: !!relayCount,
-      };
+      if (!relayCount) this.qrCodeDialog.show = false;
     },
 
     _handlePaymentRequest(json) {
@@ -2043,6 +2098,7 @@ export default defineComponent({
         // just to force refresh
         this.dmEvents = { ...this.dmEvents };
       }
+      return true;
     },
 
     _persistOrderUpdate(pubkey, eventCreatedAt, orderUpdate) {
